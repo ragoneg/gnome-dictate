@@ -198,11 +198,20 @@ gnome-extensions enable dictate@opencode.local
 2. On stop, send file to API via curl subprocess
 3. Parse JSON response, type the transcribed text
 
-**Real-time Mode (Alibaba only):**
-1. Connect to WebSocket endpoint (`wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime`)
+**Real-time Mode:** two WebSocket protocols, selected per model via the `realtimeProtocol` field (`'realtime'` default, `'inference'`).
+
+*OpenAI-compatible protocol* (`qwen3-asr-flash-realtime`, OpenAI models):
+1. Connect to `wss://api.openai.com/v1/realtime?intent=transcription` or `wss://dashscope[|-intl].aliyuncs.com/api-ws/v1/realtime?model=<id>`
 2. Send session configuration with VAD settings
 3. Stream audio chunks as base64-encoded PCM via WebSocket
 4. Receive partial and final transcription events
+5. Update on-screen text display in real-time
+
+*DashScope inference protocol* (`qwen-audio-3.0-asr-flash-streaming`, Fun-ASR):
+1. Connect to `wss://dashscope[|-intl].aliyuncs.com/api-ws/v1/inference` (no model in the URL)
+2. Send a `run-task` JSON message (model, `format: pcm`, `sample_rate: 16000`, optional `language_hints`)
+3. Wait for the `task-started` event, then stream raw PCM chunks as binary WebSocket frames
+4. Handle `result-generated` events (`payload.output.sentence`, `sentence_end` marks finals) and send `finish-task` on stop
 5. Update on-screen text display in real-time
 
 ### Text Input

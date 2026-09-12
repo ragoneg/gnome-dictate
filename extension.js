@@ -11,6 +11,7 @@ import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/ex
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import { mergeProviders } from './defaults.js';
 
 export default class DictateExtension extends Extension {
     enable() {
@@ -25,6 +26,9 @@ export default class DictateExtension extends Extension {
         this._transcribedText = '';
         this._partialText = '';
         this._textDisplay = null;
+        this._openAICommitTimer = null;
+        this._hasPendingAudio = false;
+        this._openAICommitInFlight = false;
 
         this._panelButton = new PanelMenu.Button(0.0, _('Dictate'));
 
@@ -61,6 +65,11 @@ export default class DictateExtension extends Extension {
         if (this._textDisplay) {
             this._textDisplay.destroy();
             this._textDisplay = null;
+        }
+
+        if (this._openAICommitTimer) {
+            GLib.source_remove(this._openAICommitTimer);
+            this._openAICommitTimer = null;
         }
 
         if (this._panelButton) {
@@ -147,7 +156,11 @@ export default class DictateExtension extends Extension {
     _getProviderConfig() {
         const configStr = this._settings.get_string('providers-config');
         try {
-            return JSON.parse(configStr);
+            const data = JSON.parse(configStr);
+            if (data.providers && data.providers.length > 0) {
+                data.providers = mergeProviders(data.providers);
+            }
+            return data;
         } catch (e) {
             log('[Dictate] Failed to parse providers config: ' + e.message);
             return { providers: [] };
@@ -184,6 +197,8 @@ export default class DictateExtension extends Extension {
         this._realtimeMode = this._isRealtimeMode();
         this._transcribedText = '';
         this._partialText = '';
+        this._hasPendingAudio = false;
+        this._openAICommitInFlight = false;
 
         const provider = this._getSelectedProvider();
         const model = this._getSelectedModel(provider);
@@ -197,6 +212,15 @@ export default class DictateExtension extends Extension {
         if (this._realtimeMode && !model.supportsRealtime) {
             Main.notify(_('Dictate'), _('Selected model does not support real-time mode'));
             this._realtimeMode = false;
+        }
+
+        if (!this._realtimeMode && !model.supportsBatch) {
+            const batchModel = provider.models.find(m => m.supportsBatch);
+            if (!batchModel) {
+                Main.notify(_('Dictate'), _('Selected provider has no batch transcription model'));
+                return;
+            }
+            Main.notify(_('Dictate'), _('Selected model is real-time only; using batch model: ') + batchModel.name);
         }
 
         if (this._realtimeMode) {
@@ -242,17 +266,21 @@ export default class DictateExtension extends Extension {
             return;
         }
 
-        // Check if provider supports realtime (currently only Alibaba)
+        // Check if provider supports realtime (OpenAI or Alibaba)
         const isAlibaba = provider.id.includes('alibaba') || 
                          provider.baseUrl?.includes('aliyun') ||
                          provider.baseUrl?.includes('dashscope');
+        const isOpenAI = provider.id === 'openai' || provider.baseUrl?.includes('openai.com');
         
-        if (!isAlibaba) {
-            Main.notify(_('Dictate'), _('Real-time mode currently only supported with Alibaba Cloud'));
+        if (!isAlibaba && !isOpenAI) {
+            Main.notify(_('Dictate'), _('Real-time mode currently only supported with OpenAI and Alibaba Cloud'));
             this._realtimeMode = false;
             this._startBatchRecording();
             return;
         }
+
+        this._realtimeProvider = provider;
+        this._realtimeModel = model;
 
         try {
             this._isRecording = true;
@@ -273,11 +301,35 @@ export default class DictateExtension extends Extension {
     }
 
     _getRealtimeEndpoint(provider) {
-        // Determine WebSocket endpoint based on provider region
+        // OpenAI Realtime API
+        if (provider.id === 'openai' || provider.baseUrl?.includes('openai.com')) {
+            return 'wss://api.openai.com/v1/realtime?intent=transcription';
+        }
+        // Alibaba Cloud WebSocket endpoint
         if (provider.region === 'singapore' || provider.baseUrl?.includes('intl')) {
             return 'wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime';
         }
         return 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime';
+    }
+
+    // 'realtime' = OpenAI-compatible protocol (/api-ws/v1/realtime), used by
+    // qwen3-asr-flash-realtime. 'inference' = DashScope task protocol
+    // (/api-ws/v1/inference), used by qwen-audio-3.0-asr-flash-streaming and Fun-ASR.
+    _getModelRealtimeProtocol(model) {
+        return model?.realtimeProtocol === 'inference' ? 'inference' : 'realtime';
+    }
+
+    _getInferenceEndpoint(provider) {
+        if (provider.region === 'singapore' || provider.baseUrl?.includes('intl')) {
+            return 'wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference';
+        }
+        return 'wss://dashscope.aliyuncs.com/api-ws/v1/inference';
+    }
+
+    _getRealtimeEndpointForModel(provider, model) {
+        return this._getModelRealtimeProtocol(model) === 'inference'
+            ? this._getInferenceEndpoint(provider)
+            : this._getRealtimeEndpoint(provider);
     }
 
     _connectRealtimeWebSocket(provider, model) {
@@ -290,9 +342,11 @@ export default class DictateExtension extends Extension {
 
         const language = this._settings.get_string('language') || 'auto';
         
-        const endpoint = this._getRealtimeEndpoint(provider);
+        const endpoint = this._getRealtimeEndpointForModel(provider, model);
         const modelId = model?.id || 'qwen3-asr-flash-realtime';
-        const url = `${endpoint}?model=${modelId}`;
+        const isOpenAI = provider.id === 'openai' || provider.baseUrl?.includes('openai.com');
+        const protocol = this._getModelRealtimeProtocol(model);
+        const url = (isOpenAI || protocol === 'inference') ? endpoint : `${endpoint}?model=${modelId}`;
         const origin = endpoint.replace('wss://', 'https://');
 
         log(`[Dictate] Connecting to WebSocket: ${url}`);
@@ -314,10 +368,13 @@ export default class DictateExtension extends Extension {
                 throw new Error('Failed to create Soup.Message');
             }
             
-            message.requestHeaders.replace('Authorization', `bearer ${apiKey}`);
-            message.requestHeaders.replace('OpenAI-Beta', 'realtime=v1');
+            message.requestHeaders.replace('Authorization', `Bearer ${apiKey}`);
+            const isOpenAI = provider.id === 'openai' || provider.baseUrl?.includes('openai.com');
+            if (!isOpenAI && protocol !== 'inference') {
+                message.requestHeaders.replace('OpenAI-Beta', 'realtime=v1');
+            }
             
-            log(`[Dictate] Headers set - Authorization: bearer ${apiKey.substring(0, 10)}...`);
+            log(`[Dictate] Headers set - Authorization: Bearer ${apiKey.substring(0, 10)}...`);
 
             session.websocket_connect_async(
                 message,
@@ -332,7 +389,11 @@ export default class DictateExtension extends Extension {
                             throw new Error('WebSocket connection returned null');
                         }
                         log(`[Dictate] WebSocket state: ${this._websocket.get_state()}`);
-                        this._onWebSocketConnected(language, modelId);
+                        if (protocol === 'inference') {
+                            this._onInferenceWebSocketConnected(language, model, provider);
+                        } else {
+                            this._onWebSocketConnected(language, modelId, provider);
+                        }
                     } catch (e) {
                         log(`[Dictate] WebSocket connection failed: ${e.message}`);
                         log(`[Dictate] Response status: ${message.status_code}`);
@@ -381,8 +442,11 @@ export default class DictateExtension extends Extension {
                 return;
             }
 
-            const endpoint = this._getRealtimeEndpoint(provider);
-            const url = `${endpoint}?model=${model.id}`;
+            const endpoint = this._getRealtimeEndpointForModel(provider, model);
+            const isOpenAI = provider.id === 'openai' || provider.baseUrl?.includes('openai.com');
+            const url = (isOpenAI || this._getModelRealtimeProtocol(model) === 'inference')
+                ? endpoint
+                : `${endpoint}?model=${model.id}`;
             const origin = endpoint.replace('wss://', 'https://');
 
             log(`[Dictate] Testing WebSocket connection to: ${url}`);
@@ -396,8 +460,11 @@ export default class DictateExtension extends Extension {
                     return;
                 }
                 
-                message.requestHeaders.replace('Authorization', `bearer ${apiKey}`);
-                message.requestHeaders.replace('OpenAI-Beta', 'realtime=v1');
+                message.requestHeaders.replace('Authorization', `Bearer ${apiKey}`);
+                const isOpenAITest = provider.id === 'openai' || provider.baseUrl?.includes('openai.com');
+                if (!isOpenAITest && this._getModelRealtimeProtocol(model) !== 'inference') {
+                    message.requestHeaders.replace('OpenAI-Beta', 'realtime=v1');
+                }
 
                 session.websocket_connect_async(
                     message,
@@ -442,7 +509,7 @@ export default class DictateExtension extends Extension {
         });
     }
 
-    _onWebSocketConnected(language, model) {
+    _onWebSocketConnected(language, model, provider) {
         log('[Dictate] WebSocket connected');
 
         this._websocket.connect('message', (connection, type, message) => {
@@ -464,34 +531,194 @@ export default class DictateExtension extends Extension {
             Main.notify(_('Dictate'), _('Real-time error: ' + error.message));
         });
 
-        // Build session update according to Alibaba documentation
-        const sessionUpdate = {
-            event_id: 'event_' + Date.now(),
-            type: 'session.update',
-            session: {
-                modalities: ['text'],
-                input_audio_format: 'pcm',
-                input_audio_transcription: {
-                    model: model,
-                    language: language !== 'auto' ? language : null
-                },
-                turn_detection: {
-                    type: 'server_vad',
-                    threshold: 0.5,
-                    silence_duration_ms: 400
-                }
-            }
-        };
+        let sessionUpdate;
+        const isOpenAI = provider?.id === 'openai' || provider?.baseUrl?.includes('openai.com');
 
-        // Remove null language if auto
-        if (!sessionUpdate.session.input_audio_transcription.language) {
-            delete sessionUpdate.session.input_audio_transcription.language;
+        if (isOpenAI) {
+            // OpenAI realtime transcription protocol.
+            // Some OpenAI transcription models currently reject turn_detection even
+            // though parts of the docs show it. Use manual commits and send them
+            // periodically while recording so text appears during dictation.
+            sessionUpdate = {
+                type: 'session.update',
+                session: {
+                    type: 'transcription',
+                    audio: {
+                        input: {
+                            format: {
+                                type: 'audio/pcm',
+                                rate: 24000
+                            },
+                            transcription: {
+                                model: model,
+                                language: language !== 'auto' ? language : null
+                            },
+                            turn_detection: null
+                        }
+                    }
+                }
+            };
+            if (!sessionUpdate.session.audio.input.transcription.language) {
+                delete sessionUpdate.session.audio.input.transcription.language;
+            }
+        } else {
+            // Alibaba-compatible realtime protocol
+            sessionUpdate = {
+                event_id: 'event_' + Date.now(),
+                type: 'session.update',
+                session: {
+                    modalities: ['text'],
+                    input_audio_format: 'pcm',
+                    input_audio_transcription: {
+                        model: model,
+                        language: language !== 'auto' ? language : null
+                    },
+                    turn_detection: {
+                        type: 'server_vad',
+                        threshold: 0.5,
+                        silence_duration_ms: 400
+                    }
+                }
+            };
+            if (!sessionUpdate.session.input_audio_transcription.language) {
+                delete sessionUpdate.session.input_audio_transcription.language;
+            }
         }
 
         this._websocket.send_text(JSON.stringify(sessionUpdate));
         log('[Dictate] Session update sent: ' + JSON.stringify(sessionUpdate));
 
         this._startAudioStreaming();
+
+        if (isOpenAI) {
+            this._startOpenAIPeriodicCommits();
+        }
+    }
+
+    // DashScope task protocol (qwen-audio-3.0-asr-flash-streaming, Fun-ASR):
+    // run-task -> wait for task-started -> stream binary PCM -> finish-task.
+    _onInferenceWebSocketConnected(language, model, provider) {
+        log('[Dictate] WebSocket connected (DashScope inference protocol)');
+
+        this._websocket.connect('message', (connection, type, message) => {
+            if (type === Soup.WebsocketDataType.TEXT) {
+                const data = JSON.parse(new TextDecoder().decode(message.get_data()));
+                this._handleInferenceMessage(data);
+            }
+        });
+
+        this._websocket.connect('closed', () => {
+            log('[Dictate] WebSocket closed');
+            if (this._isRecording) {
+                this._stopRecording();
+            }
+        });
+
+        this._websocket.connect('error', (connection, error) => {
+            log(`[Dictate] WebSocket error: ${error.message}`);
+            Main.notify(_('Dictate'), _('Real-time error: ' + error.message));
+        });
+
+        this._inferenceTaskId = GLib.uuid_string_random();
+        this._inferenceTaskStarted = false;
+
+        const runTask = {
+            header: {
+                action: 'run-task',
+                task_id: this._inferenceTaskId,
+                streaming: 'duplex'
+            },
+            payload: {
+                task_group: 'audio',
+                task: 'asr',
+                function: 'recognition',
+                model: model.id,
+                input: {},
+                parameters: {
+                    format: 'pcm',
+                    sample_rate: 16000,
+                    // Keeps the connection alive during long silences
+                    heartbeat: true
+                }
+            }
+        };
+
+        if (language && language !== 'auto') {
+            runTask.payload.parameters.language_hints = [language];
+        }
+
+        this._websocket.send_text(JSON.stringify(runTask));
+        log(`[Dictate] run-task sent: task=${runTask.header.task_id} model=${model.id}`);
+
+        this._startAudioStreaming();
+    }
+
+    _handleInferenceMessage(data) {
+        const event = data.header?.event;
+        log(`[Dictate] Inference event: ${event}`);
+
+        switch (event) {
+            case 'task-started':
+                this._inferenceTaskStarted = true;
+                // Audio reading is deferred until the task is accepted
+                this._readAudioChunks();
+                break;
+
+            case 'result-generated': {
+                const sentence = data.payload?.output?.sentence;
+                if (!sentence) break;
+
+                if (sentence.sentence_end) {
+                    const text = (sentence.text || '').trim();
+                    if (text) {
+                        const separator = this._transcribedText ? ' ' : '';
+                        this._transcribedText += separator + text;
+                        this._partialText = '';
+                        this._updateTextDisplay();
+                        this._typeText(separator + text);
+                    }
+                } else if (sentence.text) {
+                    this._partialText = sentence.text;
+                    this._updateTextDisplay();
+                }
+                break;
+            }
+
+            case 'task-finished':
+                log('[Dictate] Inference task finished');
+                break;
+
+            case 'task-failed':
+                log(`[Dictate] Inference task failed: ${data.header?.error_message} (${data.header?.error_code})`);
+                Main.notify(_('Dictate'), _('Error: ' + (data.header?.error_message || 'task failed')));
+                if (this._isRecording) {
+                    this._stopRecording();
+                }
+                break;
+        }
+    }
+
+    _finishInferenceTask() {
+        if (!this._websocket || this._websocket.get_state() !== Soup.WebsocketState.OPEN) return;
+
+        // Stop sending audio immediately; final results may still arrive
+        this._inferenceTaskStarted = false;
+
+        try {
+            this._websocket.send_text(JSON.stringify({
+                header: {
+                    action: 'finish-task',
+                    task_id: this._inferenceTaskId,
+                    streaming: 'duplex'
+                },
+                payload: {
+                    input: {}
+                }
+            }));
+            log('[Dictate] finish-task sent');
+        } catch (e) {
+            log(`[Dictate] Error sending finish-task: ${e.message}`);
+        }
     }
 
     _startAudioStreaming() {
@@ -499,10 +726,14 @@ export default class DictateExtension extends Extension {
         GLib.close(fd);
         this._audioFile = tempFile;
 
+        const provider = this._realtimeProvider || this._getSelectedProvider();
+        const isOpenAI = provider?.id === 'openai' || provider?.baseUrl?.includes('openai.com');
+        const sampleRate = isOpenAI ? '24000' : '16000';
+
         this._recordingProcess = Gio.Subprocess.new(
             [
                 'ffmpeg', '-y', '-f', 'pulse', '-i', 'default',
-                '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1',
+                '-acodec', 'pcm_s16le', '-ar', sampleRate, '-ac', '1',
                 '-f', 's16le', 'pipe:1'
             ],
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
@@ -512,42 +743,112 @@ export default class DictateExtension extends Extension {
             this._recordingProcess.get_stdout_pipe()
         );
 
+        // Calculate chunk size based on sample rate to avoid pipe overflow
+        // 16-bit mono = 2 bytes per sample, target ~100ms chunks
+        const sampleRateNum = parseInt(sampleRate, 10);
+        this._audioChunkSize = Math.floor(sampleRateNum * 2 * 0.1); // ~100ms of audio
+        this._audioReadInterval = 100; // ms
+
+        if (this._getModelRealtimeProtocol(this._realtimeModel) === 'inference') {
+            // The inference protocol rejects audio before task-started;
+            // _readAudioChunks is started from the task-started handler
+            return;
+        }
+
         this._readAudioChunks();
     }
 
     _readAudioChunks() {
         if (!this._isRecording || !this._websocket) return;
 
+        const chunkSize = this._audioChunkSize || 3200;
+
         this._recordingProcess.get_stdout_pipe().read_bytes_async(
-            3200,
+            chunkSize,
             GLib.PRIORITY_DEFAULT,
             null,
             (stream, result) => {
                 try {
                     const bytes = stream.read_bytes_finish(result);
                     if (bytes && bytes.get_size() > 0) {
-                        const base64Audio = GLib.base64_encode(bytes.get_data());
-                        
-                        const audioEvent = {
-                            event_id: 'event_' + Date.now(),
-                            type: 'input_audio_buffer.append',
-                            audio: base64Audio
-                        };
+                        if (this._getModelRealtimeProtocol(this._realtimeModel) === 'inference') {
+                            // DashScope inference protocol takes raw PCM as binary frames
+                            if (this._inferenceTaskStarted &&
+                                this._websocket &&
+                                this._websocket.get_state() === Soup.WebsocketState.OPEN) {
+                                this._websocket.send_binary(bytes);
+                            }
+                        } else {
+                            const base64Audio = GLib.base64_encode(bytes.get_data());
 
-                        if (this._websocket && this._websocket.get_state() === Soup.WebsocketState.OPEN) {
-                            this._websocket.send_text(JSON.stringify(audioEvent));
+                            const audioEvent = {
+                                event_id: 'event_' + Date.now(),
+                                type: 'input_audio_buffer.append',
+                                audio: base64Audio
+                            };
+
+                            if (this._websocket && this._websocket.get_state() === Soup.WebsocketState.OPEN) {
+                                this._websocket.send_text(JSON.stringify(audioEvent));
+                                const provider = this._realtimeProvider || this._getSelectedProvider();
+                                const isOpenAI = provider?.id === 'openai' || provider?.baseUrl?.includes('openai.com');
+                                if (isOpenAI) {
+                                    this._hasPendingAudio = true;
+                                }
+                            }
                         }
-
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-                            this._readAudioChunks();
-                            return GLib.SOURCE_REMOVE;
-                        });
+                    } else {
+                        log('[Dictate] No audio data read, retrying...');
                     }
+
+                    // Always schedule next read to keep the loop alive
+                    const interval = this._audioReadInterval || 100;
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, interval, () => {
+                        this._readAudioChunks();
+                        return GLib.SOURCE_REMOVE;
+                    });
                 } catch (e) {
                     log(`[Dictate] Error reading audio: ${e.message}`);
+                    // Retry on error to avoid stalling
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+                        this._readAudioChunks();
+                        return GLib.SOURCE_REMOVE;
+                    });
                 }
             }
         );
+    }
+
+    _startOpenAIPeriodicCommits() {
+        if (this._openAICommitTimer) {
+            GLib.source_remove(this._openAICommitTimer);
+            this._openAICommitTimer = null;
+        }
+
+        this._openAICommitTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1200, () => {
+            if (!this._isRecording || !this._websocket || this._websocket.get_state() !== Soup.WebsocketState.OPEN) {
+                this._openAICommitTimer = null;
+                return GLib.SOURCE_REMOVE;
+            }
+
+            this._commitOpenAIAudioBuffer('periodic');
+
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _commitOpenAIAudioBuffer(reason) {
+        if (!this._websocket || this._websocket.get_state() !== Soup.WebsocketState.OPEN) return;
+        if (!this._hasPendingAudio || this._openAICommitInFlight) return;
+
+        try {
+            this._websocket.send_text(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+            this._hasPendingAudio = false;
+            this._openAICommitInFlight = true;
+            log(`[Dictate] OpenAI audio buffer commit sent (${reason})`);
+        } catch (e) {
+            this._openAICommitInFlight = false;
+            log(`[Dictate] Error sending OpenAI commit: ${e.message}`);
+        }
     }
 
     _handleRealtimeMessage(data) {
@@ -555,7 +856,8 @@ export default class DictateExtension extends Extension {
 
         switch (data.type) {
             case 'session.created':
-                log(`[Dictate] Session created: ${data.session?.id}`);
+            case 'transcription_session.updated':
+                log(`[Dictate] Session created/updated: ${data.session?.id}`);
                 break;
                 
             case 'input_audio_buffer.speech_started':
@@ -565,7 +867,23 @@ export default class DictateExtension extends Extension {
             case 'input_audio_buffer.speech_stopped':
                 log('[Dictate] Speech stopped');
                 break;
+
+            case 'input_audio_buffer.committed':
+                log('[Dictate] Audio buffer committed');
+                this._openAICommitInFlight = false;
+                if (!this._isRecording && this._hasPendingAudio) {
+                    this._commitOpenAIAudioBuffer('final-after-inflight');
+                }
+                break;
                 
+            case 'conversation.item.input_audio_transcription.delta':
+            case 'transcript.text.delta':
+                if (data.delta) {
+                    this._partialText = (this._partialText || '') + data.delta;
+                    this._updateTextDisplay();
+                }
+                break;
+
             case 'conversation.item.input_audio_transcription.text':
                 if (data.text) {
                     this._partialText = data.text;
@@ -574,17 +892,36 @@ export default class DictateExtension extends Extension {
                 break;
                 
             case 'conversation.item.input_audio_transcription.completed':
+                this._openAICommitInFlight = false;
+                if (!this._isRecording && this._hasPendingAudio) {
+                    this._commitOpenAIAudioBuffer('final-after-completed');
+                }
                 if (data.transcript) {
-                    this._transcribedText += (this._transcribedText ? ' ' : '') + data.transcript;
+                    const separator = this._transcribedText ? ' ' : '';
+                    const transcript = data.transcript.trim();
+                    this._transcribedText += separator + transcript;
                     this._partialText = '';
                     this._updateTextDisplay();
                     
-                    this._typeText(data.transcript);
+                    this._typeText(separator + transcript);
+                }
+                break;
+
+            case 'transcript.text.done':
+                if (data.text) {
+                    const separator = this._transcribedText ? ' ' : '';
+                    const text = data.text.trim();
+                    this._transcribedText += separator + text;
+                    this._partialText = '';
+                    this._updateTextDisplay();
+                    
+                    this._typeText(separator + text);
                 }
                 break;
                 
             case 'error':
                 log(`[Dictate] Real-time error: ${data.error?.message}`);
+                this._openAICommitInFlight = false;
                 Main.notify(_('Dictate'), _('Error: ' + (data.error?.message || 'Unknown error')));
                 break;
         }
@@ -640,14 +977,31 @@ export default class DictateExtension extends Extension {
             this._hideTextDisplay();
         };
 
+        const shouldTranscribeBatch = !this._realtimeMode;
+        let batchTranscriptionDeferred = false;
+
         try {
+            if (this._openAICommitTimer) {
+                GLib.source_remove(this._openAICommitTimer);
+                this._openAICommitTimer = null;
+            }
+
             if (this._realtimeMode && this._websocket) {
                 if (this._websocket.get_state() === Soup.WebsocketState.OPEN) {
-                    const finishEvent = {
-                        event_id: 'event_' + Date.now(),
-                        type: 'session.finish'
-                    };
-                    this._websocket.send_text(JSON.stringify(finishEvent));
+                    const provider = this._realtimeProvider || this._getSelectedProvider();
+                    const isOpenAI = provider?.id === 'openai' || provider?.baseUrl?.includes('openai.com');
+
+                    if (isOpenAI) {
+                        this._commitOpenAIAudioBuffer('final');
+                    } else if (this._getModelRealtimeProtocol(this._realtimeModel) === 'inference') {
+                        this._finishInferenceTask();
+                    } else {
+                        const finishEvent = {
+                            event_id: 'event_' + Date.now(),
+                            type: 'session.finish'
+                        };
+                        this._websocket.send_text(JSON.stringify(finishEvent));
+                    }
                     
                     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
                         if (this._websocket) {
@@ -660,9 +1014,33 @@ export default class DictateExtension extends Extension {
             }
 
             if (this._recordingProcess) {
+                const process = this._recordingProcess;
+                batchTranscriptionDeferred = shouldTranscribeBatch;
                 try {
-                    this._recordingProcess.send_signal(15);
-                    this._recordingProcess.wait(null);
+                    process.send_signal(15);
+                    process.wait_async(null, (proc, result) => {
+                        try {
+                            proc.wait_finish(result);
+                            log('[Dictate] Recording process stopped');
+                        } catch (e) {
+                            log(`[Dictate] Error finishing recording process wait: ${e.message}`);
+                        }
+
+                        if (shouldTranscribeBatch) {
+                            log('[Dictate] Starting batch transcription after recorder exit');
+                            this._transcribeAudio();
+                        }
+                    });
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+                        try {
+                            if (!process.get_if_exited()) {
+                                process.force_exit();
+                            }
+                        } catch (e) {
+                            log(`[Dictate] Error force-stopping recording process: ${e.message}`);
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    });
                 } catch (e) {
                     log(`[Dictate] Error stopping recording process: ${e.message}`);
                 }
@@ -674,8 +1052,12 @@ export default class DictateExtension extends Extension {
             log('[Dictate] Icon reset complete');
 
             if (!this._realtimeMode) {
-                log('[Dictate] Starting batch transcription');
-                this._transcribeAudio();
+                if (!batchTranscriptionDeferred) {
+                    log('[Dictate] Starting batch transcription');
+                    this._transcribeAudio();
+                } else {
+                    log('[Dictate] Waiting for recorder exit before batch transcription');
+                }
             } else {
                 const finalText = this._transcribedText + (this._partialText ? ' ' + this._partialText : '');
                 if (finalText.trim()) {
@@ -720,10 +1102,18 @@ export default class DictateExtension extends Extension {
             return;
         }
 
-        const model = this._getSelectedModel(provider);
+        let model = this._getSelectedModel(provider);
         if (!model) {
             Main.notify(_('Dictate'), _('No model selected'));
             return;
+        }
+        if (!model.supportsBatch) {
+            model = provider.models.find(m => m.supportsBatch);
+            if (!model) {
+                Main.notify(_('Dictate'), _('Selected provider has no batch transcription model'));
+                return;
+            }
+            log(`[Dictate] Selected model is not batch-compatible, using ${model.id}`);
         }
 
         try {
@@ -754,7 +1144,7 @@ export default class DictateExtension extends Extension {
                 'curl', '-s', '-X', 'POST',
                 `${baseUrl}/audio/transcriptions`,
                 '-H', `Authorization: Bearer ${apiKey}`,
-                '-F', `file=@${this._audioFile}`,
+                '-F', `file=@${this._audioFile};filename=dictate.wav;type=audio/wav`,
                 '-F', `model=${model.id}`
             ];
 
@@ -821,6 +1211,9 @@ export default class DictateExtension extends Extension {
 
             // Use native DashScope API (non-compatible mode)
             const endpoint = `${baseUrl}/services/aigc/multimodal-generation/generation`;
+            // qwen-audio-3.0/fun-asr need an explicit format and take language
+            // hints; qwen3-asr ignores format and uses asr_options.language
+            const isNextGenAsr = /^(qwen-audio-3\.0|fun-asr)/.test(model.id);
             const requestBody = {
                 model: model.id,
                 input: {
@@ -836,6 +1229,7 @@ export default class DictateExtension extends Extension {
                     ]
                 },
                 parameters: {
+                    format: 'wav',
                     asr_options: {
                         enable_itn: false
                     }
@@ -848,7 +1242,11 @@ export default class DictateExtension extends Extension {
                     'it': 'it', 'de': 'de', 'fr': 'fr', 'es': 'es'
                 };
                 const lang = langMap[language] || language;
-                requestBody.parameters.asr_options.language = lang;
+                if (isNextGenAsr) {
+                    requestBody.parameters.language_hints = [lang];
+                } else {
+                    requestBody.parameters.asr_options.language = lang;
+                }
             }
 
             const requestJson = JSON.stringify(requestBody);
@@ -906,13 +1304,19 @@ export default class DictateExtension extends Extension {
                         reject(new Error(response.error.message));
                         return;
                     }
+                    // Top-level errors (e.g. UNSUPPORTED_FORMAT) carry code/message
+                    if (response.code && response.message) {
+                        reject(new Error(response.code + ': ' + response.message));
+                        return;
+                    }
 
-                    if (response.output && response.output.choices && response.output.choices[0]) {
-                        const choice = response.output.choices[0];
-                        if (choice.message && choice.message.content && choice.message.content[0]) {
-                            resolve(choice.message.content[0].text || '');
-                            return;
-                        }
+                    // qwen3-asr returns output.choices[0].message.content[0].text;
+                    // qwen-audio-3.0/fun-asr return output.output.sentence.text
+                    const text = response.output?.choices?.[0]?.message?.content?.[0]?.text
+                        ?? response.output?.output?.sentence?.text;
+                    if (text !== undefined && text !== null) {
+                        resolve(text);
+                        return;
                     }
 
                     resolve('');
@@ -1016,25 +1420,22 @@ export default class DictateExtension extends Extension {
         // Use xclip/xsel for X11 clipboard, then paste with Ctrl+V
         this._copyToClipboard(text);
         
+        // Check if active window is a terminal
+        const isTerminal = this._isTerminalWindow();
+        log(`[Dictate] Active window is terminal: ${isTerminal}`);
+        
         // Small delay to ensure clipboard is set, then paste
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             try {
-                if (tool === 'xdotool') {
-                    // For xdotool, activate the active window first, then paste
-                    // Try Ctrl+V first, then Shift+Ctrl+V for terminals
-                    GLib.spawn_command_line_async(`${toolPath} key ctrl+v`);
-                    
-                    // Try Shift+Ctrl+V after a short delay (for terminals)
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                        try {
-                            GLib.spawn_command_line_async(`${toolPath} key shift+ctrl+v`);
-                        } catch (e) {
-                            // Ignore error
-                        }
-                        return GLib.SOURCE_REMOVE;
-                    });
+                if (isTerminal) {
+                    // Terminal: use Shift+Ctrl+V
+                    if (tool === 'xdotool') {
+                        GLib.spawn_command_line_async(`${toolPath} key shift+ctrl+v`);
+                    } else {
+                        GLib.spawn_command_line_async(`${toolPath} key shift+ctrl+v`);
+                    }
                 } else {
-                    // Simulate Ctrl+V with other tools
+                    // Regular app: use Ctrl+V
                     GLib.spawn_command_line_async(`${toolPath} key ctrl+v`);
                 }
             } catch (e) {
@@ -1049,26 +1450,86 @@ export default class DictateExtension extends Extension {
         // Copy to clipboard using wl-copy (Wayland) or xclip (X11), then paste with ydotool
         this._copyToClipboard(text);
         
-        // Small delay to ensure clipboard is set, then paste with Ctrl+V
+        // Check if active window is a terminal
+        const isTerminal = this._isTerminalWindow();
+        log(`[Dictate] Active window is terminal: ${isTerminal}`);
+        
+        // Small delay to ensure clipboard is set, then paste
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             try {
-                // Simulate Ctrl+V with ydotool (key codes: 29=Ctrl, 47=v)
-                GLib.spawn_command_line_async(`${toolPath} key 29:1 47:1 47:0 29:0`);
-                
-                // Also try Shift+Ctrl+V for terminals (key codes: 42=Shift, 29=Ctrl, 47=v)
-                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                    try {
-                        GLib.spawn_command_line_async(`${toolPath} key 42:1 29:1 47:1 47:0 29:0 42:0`);
-                    } catch (e) {
-                        // Ignore error
-                    }
-                    return GLib.SOURCE_REMOVE;
-                });
+                if (isTerminal) {
+                    // Terminal: use Shift+Ctrl+V (key codes: 42=Shift, 29=Ctrl, 47=v)
+                    GLib.spawn_command_line_async(`${toolPath} key 42:1 29:1 47:1 47:0 29:0 42:0`);
+                } else {
+                    // Regular app: use Ctrl+V (key codes: 29=Ctrl, 47=v)
+                    GLib.spawn_command_line_async(`${toolPath} key 29:1 47:1 47:0 29:0`);
+                }
             } catch (e) {
                 log(`[Dictate] Failed to paste with ydotool: ${e.message}`);
             }
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    _isTerminalWindow() {
+        try {
+            const display = Gdk.Display.get_default();
+            if (!display) return false;
+            
+            // Get the active window using Meta
+            const workspaceManager = global.workspace_manager;
+            const activeWorkspace = workspaceManager.get_active_workspace();
+            if (!activeWorkspace) return false;
+            
+            // Get all windows and find the focused one
+            const windows = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, activeWorkspace);
+            if (!windows || windows.length === 0) return false;
+            
+            // The first window in the tab list is usually the active one
+            const activeWindow = windows[0];
+            if (!activeWindow) return false;
+            
+            // Get window class (WM_CLASS)
+            const wmClass = activeWindow.get_wm_class();
+            const wmClassInstance = activeWindow.get_wm_class_instance();
+            
+            log(`[Dictate] Window class: ${wmClass}, instance: ${wmClassInstance}`);
+            
+            // List of known terminal emulators
+            const terminalClasses = [
+                'gnome-terminal', 'gnome-terminal-server',
+                'xterm', 'xterm-256color',
+                'konsole', 'yakuake',
+                'alacritty',
+                'kitty',
+                'terminator',
+                'tilix',
+                'rxvt', 'urxvt',
+                'st', 'st-256color',
+                'guake',
+                'tilda',
+                'hyper',
+                'wezterm',
+                'blackbox',
+                'ptyxis',
+                'Console',  // GNOME Console (nuovo terminale di GNOME)
+            ];
+            
+            const windowClassLower = (wmClass || '').toLowerCase();
+            const windowInstanceLower = (wmClassInstance || '').toLowerCase();
+            
+            for (const term of terminalClasses) {
+                if (windowClassLower.includes(term.toLowerCase()) || 
+                    windowInstanceLower.includes(term.toLowerCase())) {
+                    return true;
+                }
+            }
+            
+            return false;
+        } catch (e) {
+            log(`[Dictate] Error checking terminal window: ${e.message}`);
+            return false;
+        }
     }
 
     _copyToClipboard(text) {

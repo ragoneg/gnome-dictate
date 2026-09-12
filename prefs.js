@@ -4,143 +4,7 @@ import Gio from 'gi://Gio';
 import Adw from 'gi://Adw';
 
 import {ExtensionPreferences, gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
-
-// ============================================================================
-// DEFAULT PROVIDER DATA WITH PRICING
-// ============================================================================
-
-const DEFAULT_PROVIDERS = [
-    {
-        id: 'openai',
-        name: 'OpenAI',
-        apiKey: '',
-        baseUrl: 'https://api.openai.com/v1',
-        region: null,
-        proxyEnabled: false,
-        proxyUrl: '',
-        models: [
-            {
-                id: 'whisper-1',
-                name: 'Whisper-1',
-                description: 'Open source ASR model trained on 680,000 hours of multilingual data. Excellent for general transcription with support for 99 languages.',
-                releaseDate: '2022-09',
-                price: 0.36,
-                currency: 'USD',
-                priceUnit: 'hour',
-                supportsBatch: true,
-                supportsRealtime: false,
-                languages: ['auto', 'en', 'zh', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'pt', 'ru']
-            },
-            {
-                id: 'gpt-4o-transcribe',
-                name: 'GPT-4o Transcribe',
-                description: 'Next-gen speech-to-text with improved word error rate. Uses GPT-4o architecture for better language understanding and noise handling.',
-                releaseDate: '2025-03',
-                price: 0.36,
-                currency: 'USD',
-                priceUnit: 'hour',
-                supportsBatch: true,
-                supportsRealtime: false,
-                languages: ['auto', 'en', 'zh', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'pt', 'ru']
-            },
-            {
-                id: 'gpt-4o-mini-transcribe',
-                name: 'GPT-4o Mini Transcribe',
-                description: 'Cost-efficient version of GPT-4o Transcribe with 50% lower price. Great for high-volume transcription with good accuracy.',
-                releaseDate: '2025-03',
-                price: 0.18,
-                currency: 'USD',
-                priceUnit: 'hour',
-                supportsBatch: true,
-                supportsRealtime: false,
-                languages: ['auto', 'en', 'zh', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'pt', 'ru']
-            }
-        ]
-    },
-    {
-        id: 'alibaba',
-        name: 'Alibaba Cloud',
-        apiKey: '',
-        baseUrl: 'https://dashscope.aliyuncs.com/api/v1',
-        region: 'beijing',
-        proxyEnabled: false,
-        proxyUrl: '',
-        models: [
-            {
-                id: 'qwen3-asr-flash',
-                name: 'Qwen3-ASR-Flash (Batch)',
-                description: 'Alibaba\'s latest ASR model with lower WER than GPT-4o-transcribe. Optimized for Chinese with support for Cantonese and Sichuan dialects.',
-                releaseDate: '2025-09',
-                price: 0.8,
-                currency: 'CNY',
-                priceUnit: 'hour',
-                supportsBatch: true,
-                supportsRealtime: false,
-                languages: ['auto', 'zh', 'en', 'yue', 'sichuan']
-            },
-            {
-                id: 'qwen3-asr-flash-realtime',
-                name: 'Qwen3-ASR-Flash-Realtime',
-                description: 'Real-time streaming version of Qwen3-ASR with WebSocket support. Low latency with excellent Chinese/English bilingual recognition.',
-                releaseDate: '2025-09',
-                price: 1.5,
-                currency: 'CNY',
-                priceUnit: 'hour',
-                supportsBatch: false,
-                supportsRealtime: true,
-                languages: ['auto', 'zh', 'en', 'yue', 'sichuan']
-            },
-            {
-                id: 'qwen3-asr-flash-realtime-2025-10-27',
-                name: 'Qwen3-ASR-Flash-Realtime (Snapshot)',
-                description: 'Stable snapshot version of Qwen3-ASR-Realtime from Oct 2025. Use this for production stability.',
-                releaseDate: '2025-10',
-                price: 1.5,
-                currency: 'CNY',
-                priceUnit: 'hour',
-                supportsBatch: false,
-                supportsRealtime: true,
-                languages: ['auto', 'zh', 'en', 'yue', 'sichuan']
-            },
-            {
-                id: 'qwen3-asr-flash-filetrans',
-                name: 'Qwen3-ASR-Flash-FileTrans',
-                description: 'File transcription variant of Qwen3-ASR-Flash. Optimized for long audio files with improved punctuation and speaker diarization.',
-                releaseDate: '2025-09',
-                price: 0.8,
-                currency: 'CNY',
-                priceUnit: 'hour',
-                supportsBatch: true,
-                supportsRealtime: false,
-                languages: ['auto', 'zh', 'en', 'yue', 'sichuan']
-            },
-            {
-                id: 'paraformer-realtime-v2',
-                name: 'Paraformer Realtime V2',
-                description: 'Non-autoregressive end-to-end ASR model from Alibaba DAMO Academy. Real-time streaming with good accuracy for Chinese and English.',
-                releaseDate: '2023-10',
-                price: 1.2,
-                currency: 'CNY',
-                priceUnit: 'hour',
-                supportsBatch: false,
-                supportsRealtime: true,
-                languages: ['zh', 'en']
-            },
-            {
-                id: 'paraformer-v2',
-                name: 'Paraformer V2 (Batch)',
-                description: 'Batch version of Paraformer V2. Cost-effective solution for file-based transcription. Best for Chinese audio files.',
-                releaseDate: '2023-10',
-                price: 0.6,
-                currency: 'CNY',
-                priceUnit: 'hour',
-                supportsBatch: true,
-                supportsRealtime: false,
-                languages: ['zh', 'en']
-            }
-        ]
-    }
-];
+import { DEFAULT_PROVIDERS, mergeProviders } from './defaults.js';
 
 const REGIONS = {
     alibaba: [
@@ -184,8 +48,7 @@ class ProviderManagerDialog extends Adw.Window {
         try {
             const data = JSON.parse(config);
             if (data.providers && data.providers.length > 0) {
-                // Ensure backward compatibility: add missing properties with defaults
-                return data.providers.map(provider => ({
+                return mergeProviders(data.providers).map(provider => ({
                     ...provider,
                     proxyEnabled: provider.proxyEnabled ?? false,
                     proxyUrl: provider.proxyUrl ?? ''
@@ -280,7 +143,7 @@ class ProviderManagerDialog extends Adw.Window {
         // OpenAI option
         const openaiRow = new Adw.ActionRow({
             title: _('OpenAI'),
-            subtitle: _('Whisper, GPT-4o Transcribe models'),
+            subtitle: _('GPT Transcribe, GPT-4o Transcribe, Whisper models'),
             iconName: 'audio-input-microphone-symbolic'
         });
         openaiRow.activatable = true;
@@ -293,7 +156,7 @@ class ProviderManagerDialog extends Adw.Window {
         // Alibaba option
         const alibabaRow = new Adw.ActionRow({
             title: _('Alibaba Cloud'),
-            subtitle: _('Qwen3-ASR, Paraformer models with real-time support'),
+            subtitle: _('Qwen3-ASR, Qwen-Audio-3.0-ASR models with real-time support'),
             iconName: 'network-server-symbolic'
         });
         alibabaRow.activatable = true;
@@ -911,6 +774,7 @@ class ModelEditorDialog extends Adw.AlertDialog {
             priceUnit: 'hour',
             supportsBatch: true,
             supportsRealtime: false,
+            realtimeProtocol: 'realtime',
             languages: ['auto', 'en']
         };
         this._onSave = onSave;
@@ -977,6 +841,26 @@ class ModelEditorDialog extends Adw.AlertDialog {
         capsBox.append(realtimeCheck);
 
         contentBox.append(capsBox);
+
+        // Real-time protocol (only used when "Supports Real-time" is checked)
+        const protocolBox = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL,
+            spacing: 8,
+            marginTop: 8
+        });
+        protocolBox.append(new Gtk.Label({ label: _('Real-time protocol:') }));
+
+        const protocolOptions = ['realtime', 'inference'];
+        const protocolDrop = new Gtk.DropDown({
+            model: Gtk.StringList.new([_('OpenAI-compatible'), _('DashScope inference')]),
+            selected: Math.max(0, protocolOptions.indexOf(this._model.realtimeProtocol || 'realtime'))
+        });
+        protocolDrop.connect('notify::selected', () => {
+            this._model.realtimeProtocol = protocolOptions[protocolDrop.selected];
+        });
+        protocolBox.append(protocolDrop);
+
+        contentBox.append(protocolBox);
 
         // Pricing
         const priceBox = new Gtk.Box({
@@ -1356,34 +1240,11 @@ export default class DictatePreferences extends ExtensionPreferences {
         try {
             const data = JSON.parse(config);
             if (!data.providers || data.providers.length === 0) {
-                return DEFAULT_PROVIDERS;
+                return JSON.parse(JSON.stringify(DEFAULT_PROVIDERS));
             }
-            
-            // Merge saved providers with defaults to add missing fields (description, releaseDate)
-            return data.providers.map(savedProvider => {
-                const defaultProvider = DEFAULT_PROVIDERS.find(p => p.id === savedProvider.id);
-                if (!defaultProvider) return savedProvider;
-                
-                // Merge models to add description and releaseDate
-                const mergedModels = savedProvider.models.map(savedModel => {
-                    const defaultModel = defaultProvider.models.find(m => m.id === savedModel.id);
-                    if (!defaultModel) return savedModel;
-                    
-                    return {
-                        ...defaultModel,  // Use defaults for description, releaseDate, etc.
-                        ...savedModel,    // Override with saved values (apiKey, etc.)
-                        description: defaultModel.description || '',
-                        releaseDate: defaultModel.releaseDate || ''
-                    };
-                });
-                
-                return {
-                    ...savedProvider,
-                    models: mergedModels
-                };
-            });
+            return mergeProviders(data.providers);
         } catch (e) {
-            return DEFAULT_PROVIDERS;
+            return JSON.parse(JSON.stringify(DEFAULT_PROVIDERS));
         }
     }
 
