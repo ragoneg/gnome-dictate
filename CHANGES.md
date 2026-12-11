@@ -1,5 +1,9 @@
 # Changes Made to Dictate Extension
 
+## GNOME 51 compatibility
+
+- Added GNOME 51 to the supported Shell versions. Verified the extension can be enabled, disabled, and re-enabled in an isolated GNOME Shell 51.1 session. Audio capture and transcription were not tested as part of this check.
+
 ## 2026-09-12 — Fixed Empty Result with Qwen-Audio-3.0 / Fun-ASR Batch Models (extension.js)
 
 Batch transcription with the new-generation Alibaba models returned "No speech detected". Root cause confirmed with live API tests (using the configured key, never printed): the models require `parameters.format` and answer with a different response shape.
